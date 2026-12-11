@@ -1,0 +1,28 @@
+name: Verify installer
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Install distribution packages and isolated ACME server
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y nginx certbot curl openssl iproute2 procps
+          curl -fsSL -o "$RUNNER_TEMP/pebble.tgz" https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-amd64.tar.gz
+          echo "7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2  $RUNNER_TEMP/pebble.tgz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/pebble-bin"
+          tar -xzf "$RUNNER_TEMP/pebble.tgz" -C "$RUNNER_TEMP/pebble-bin"
+          bin=$(find "$RUNNER_TEMP/pebble-bin" -type f -name pebble -print -quit)
+          sudo install -m 0755 "$bin" /usr/local/bin/pebble
+      - name: Live nginx, real ACME HTTP-01, rollback and Linux TCP controls
+        run: sudo env SELFSTEAL_DISPOSABLE_RUNNER=YES bash tests/linux-smoke.sh
