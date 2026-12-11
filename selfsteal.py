@@ -2,13 +2,13 @@
 """Set up a loopback TLS origin for an existing Xray REALITY inbound. Python 3.9+."""
 
 from __future__ import annotations
+
 import argparse
 import contextlib
 import hashlib
 import ipaddress
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 VHOST = Path("/etc/nginx/conf.d/selfsteal.conf")
 STATE = Path("/var/lib/selfstealsni")
@@ -80,18 +81,22 @@ def make_plan(a):
         cert = safe_path(a.cert)
         key = safe_path(a.key or cert.rsplit("/", 1)[0] + "/privkey.pem")
     else:
-        directory = safe_path(a.cert_dir)
+        directory = safe_path(a.cert_dir.rstrip("/"))
         cert, key = directory + "/fullchain.pem", directory + "/privkey.pem"
     require(cert != key, "Сертификат и закрытый ключ должны быть разными файлами.")
-    plan = dict(
-        domain=d,
-        port=a.port,
-        certificate=cert,
-        key_file=key,
-        ca=a.ca,
-        realitySettings=dict(target=f"127.0.0.1:{a.port}", serverNames=[d], xver=0),
-        sysctl=settings(a),
-    )
+    plan = {
+        "domain": d,
+        "port": a.port,
+        "certificate": cert,
+        "key_file": key,
+        "ca": a.ca,
+        "realitySettings": {
+            "target": f"127.0.0.1:{a.port}",
+            "serverNames": [d],
+            "xver": 0,
+        },
+        "sysctl": settings(a),
+    }
     if a.network in ("idle", "mobile"):
         plan["sockopt"] = {
             "tcpKeepAliveIdle": a.idle,
@@ -126,8 +131,7 @@ def run(*args, timeout=20, check=True):
         r = subprocess.run(
             [str(x) for x in args],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as ex:
@@ -197,13 +201,71 @@ def change_files(updates, accept, recover):
         raise
 
 
-def free_port(port, host="127.0.0.1"):
-    with socket.socket() as s:
-        try:
-            s.bind((host, port))
-            return True
-        except OSError:
-            return False
+def listeners(port):
+    # A TIME_WAIT socket is not a listener; consider IPv6 as well as IPv4.
+    return run("ss", "-H", "-ltn", f"sport = :{port}").stdout.splitlines()
+
+
+def package_port80_free():
+    if shutil.which("ss"):
+        return not listeners(80)
+    tables = [x for x in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")) if x.is_file()]
+    require(tables, "Не удалось проверить TCP/80; установи iproute2.")
+    for table in tables:
+        for row in table.read_text().splitlines()[1:]:
+            col = row.split()
+            if col[3] == "0A" and int(col[1].split(":")[-1], 16) == 80:
+                return False
+    return True
+
+
+def tcp_counters(text):
+    names = {
+        "Tcp.RetransSegs",
+        "Tcp.EstabResets",
+        "TcpExt.TCPTimeouts",
+        "TcpExt.TCPMTUPFail",
+        "TcpExt.TCPMTUPSuccess",
+    }
+    lines = text.splitlines()
+    result = {}
+    for header, values in zip(lines, lines[1:]):
+        h = header.split()
+        v = values.split()
+        if not h or len(h) != len(v) or h[0] != v[0]:
+            continue
+        for name, raw in zip(h[1:], v[1:]):
+            key = h[0].rstrip(":") + "." + name
+            if key in names and raw.isdecimal():
+                result[key] = int(raw)
+    return result
+
+
+def diagnose(seconds, port):
+    require(
+        1 <= seconds <= 120 and 1 <= port <= 65535,
+        "Допустимо 1–120 с и TCP-порт 1–65535.",
+    )
+
+    def sample():
+        return tcp_counters(
+            "\n".join(Path("/proc/net/" + n).read_text() for n in ("snmp", "netstat"))
+        )
+
+    first = sample()
+    time.sleep(seconds)
+    last = sample()
+    count = len(
+        run(
+            "ss", "-H", "-tn", "state", "established", f"sport = :{port}"
+        ).stdout.splitlines()
+    )
+    return {
+        "interval_seconds": seconds,
+        "public_port": port,
+        "established_on_port": count,
+        "host_tcp_delta": {k: last[k] - v for k, v in first.items() if k in last},
+    }
 
 
 def cert_check(p):
@@ -287,6 +349,12 @@ def live(p, fingerprint):
 def health(p, fingerprint, attempts=12):
     for i in range(attempts):
         try:
+            rows = listeners(p["port"])
+            require(
+                len(rows) == 1
+                and rows[0].split()[3] == f"127.0.0.1:{p['port']}".encode(),
+                "Ожидался единственный loopback-слушатель.",
+            )
             live(p, fingerprint)
             return
         except (OSError, Error) as ex:
@@ -413,7 +481,7 @@ def webroot_probe(domain, webroot):
 def obtain(a):
     acme_args(a, None)  # consent before any challenge
     root = a.webroot
-    if not root and not free_port(80, "0.0.0.0"):
+    if not root and listeners(80):
         root = "/var/www/html"
     if root:
         webroot_probe(a.domain, root)
@@ -449,7 +517,7 @@ def dependencies(a):
         )
         if "nginx" in missing:
             require(
-                free_port(80, "0.0.0.0"),
+                package_port80_free(),
                 "Порт 80 занят: автоматическая установка пакетного nginx небезопасна.",
             )
         run("apt-get", "update", timeout=300)
@@ -496,15 +564,15 @@ def snapshot(files, was_active):
     for path, new in files.items():
         old = read_regular(path)
         records.append(
-            dict(
-                path=str(path),
-                expect=digest(new),
-                old=None
+            {
+                "path": str(path),
+                "expect": digest(new),
+                "old": None
                 if old is None
                 else [base64.b64encode(old[0]).decode(), old[1]],
-            )
+            }
         )
-    return dict(active=was_active, files=records)
+    return {"active": was_active, "files": records}
 
 
 def rollback():
@@ -543,7 +611,7 @@ def issue_hook(p):
     return (
         "#!/bin/sh\n"
         + MARK
-        + f'[ "${{RENEWED_LINEAGE:-}}" = "{lineage}" ] || exit 0\n/usr/sbin/nginx -t && /usr/bin/systemctl reload nginx\n'
+        + f'[ "${{RENEWED_LINEAGE:-}}" = "{lineage}" ] || exit 0\n/usr/sbin/nginx -qt && /usr/bin/systemctl reload nginx\n'
     ).encode()
 
 
@@ -630,7 +698,7 @@ def install(a, p):
         except Error:
             pass
     if changed:
-        files[STATE / "previous.json"] = json_item(snapshot(files, was))
+        files = {STATE / "previous.json": json_item(snapshot(files, was)), **files}
     change_files(
         files, lambda: (activate(), health(p, fp)), lambda: restore_service(was)
     )
@@ -723,7 +791,7 @@ def net_change(want, persist):
         return
     require(prevfile is None, "Уже существует чужой файл " + str(SYSFILE))
     old = {k: get_sys(k) for k in want}
-    log = json_item(dict(old=old, want=want, persist=persist))
+    log = json_item({"old": old, "want": want, "persist": persist})
     # Write the restore journal before touching the live kernel. Only our small allowlist is applied.
     put(record, log)
     try:
@@ -841,6 +909,9 @@ def parser():
     net = s.add_parser("net")
     sub = net.add_subparsers(dest="action", required=True)
     sub.add_parser("show")
+    diag = sub.add_parser("diagnose")
+    diag.add_argument("--seconds", type=int, default=5)
+    diag.add_argument("--public-port", type=int, default=443)
     sub.add_parser("restore")
     net_options(sub.add_parser("apply"))
     return p
@@ -858,6 +929,9 @@ def main(argv=None):
         "Установка рассчитана на Linux с systemd; plan доступен без root.",
     )
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
+    if a.command == "net" and a.action == "diagnose":
+        print(json.dumps(diagnose(a.seconds, a.public_port), indent=2))
+        return
     if a.command == "net" and a.action == "show":
         print(json.dumps({k: get_sys(k) for k in NET_KEYS}, indent=2))
         return

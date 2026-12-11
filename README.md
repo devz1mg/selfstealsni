@@ -1,112 +1,66 @@
 # SelfSteal SNI для Xray REALITY
 
-[Конфиг nginx](selfsteal.conf) отдаёт страницу «Стенд работает» на твоём домене. Публичный TCP-порт `443` слушает Xray: обычный HTTPS-запрос он передаёт в nginx на `127.0.0.1:8443`, а подключение VLESS обслуживает сам. Открывать `8443` в фаерволе не нужно.
+[Установщик](selfsteal.py) поднимает локальный TLS-сайт nginx для **уже работающего** Xray на Debian 12+ или Ubuntu 22.04+ с systemd. Публичный TCP `443` остаётся у Xray; nginx слушает только `127.0.0.1:8443`. Открывать `8443` наружу не нужно. Домен должен указывать прямо на VPS без проксирующего CDN. У nginx и Xray должен быть общий loopback, а не два изолированных Docker-контейнера.
 
-Сайт уже работает? Переходи к [замене сертификата](#как-заменить-сертификат-на-работающем-сервере).
-
-## Установка на Debian / Ubuntu
-
-Нужны рабочий inbound REALITY и свой домен. Запись `A` (и `AAAA`, если она есть) должна указывать прямо на VPS, без проксирования через CDN. Команды ниже рассчитаны на nginx и Xray в одном сетевом пространстве: у двух отдельных Docker-контейнеров разный `127.0.0.1`.
-
-**1. Проверь порты и скачай конфиг.** Выполняй команды в одной SSH-сессии. Подставь свой домен без `https://` и порта:
+## Быстрый старт
 
 ```bash
-DOMAIN='vpn.example.com'
-VHOST=/etc/nginx/conf.d/selfsteal.conf
-sudo ss -ltnp '( sport = :80 or sport = :443 or sport = :8443 )'
+curl -fsSL https://raw.githubusercontent.com/devz1mg/selfstealsni/main/selfsteal.py -o selfsteal.py
+sudo python3 selfsteal.py
 ```
 
-`443` оставь Xray; `127.0.0.1:8443` должен быть свободен. Если пакеты уже установлены, пропусти команду `apt`. При первой установке пакет nginx может запустить стандартный сайт на `80`. Если порт занят другим сервисом или нужен ACME-клиенту в режиме `standalone`, сначала согласуй, кто будет слушать `80` при продлении.
+Мастер спросит домен и предложит `/root/cert/<домен>/`. Можно ввести каталог, путь к `fullchain.pem` или `+` для выпуска нового сертификата. Недостающие пакеты устанавливаются через apt только с согласия. Перед запуском от root можно просмотреть скачанный файл.
+
+Для установки **без диалога** выбери одну команду:
 
 ```bash
-sudo apt update && sudo apt install -y nginx curl openssl ca-certificates
-nginx -v
-WORK=$(mktemp -d)
-curl -fsSL https://raw.githubusercontent.com/devz1mg/selfstealsni/main/selfsteal.conf -o "$WORK/template.conf" &&
-  sed "s/sni\.example\.com/$DOMAIN/g" "$WORK/template.conf" > "$WORK/selfsteal.conf"
+# Готовая пара fullchain.pem + privkey.pem
+sudo python3 selfsteal.py install --domain vpn.example.com --cert-dir /root/cert/vpn.example.com --install-deps
+
+# Нестандартные имена или разные каталоги
+sudo python3 selfsteal.py install --domain vpn.example.com --cert /srv/tls/fullchain.pem --key /srv/tls/site.key
+
+# Выпустить сертификат Let's Encrypt (домен должен быть доступен снаружи по TCP/80)
+sudo python3 selfsteal.py install --domain vpn.example.com --issue --agree-tos --install-deps
 ```
 
-**2. Укажи сертификат.** По умолчанию конфиг ищет `fullchain.pem` и `privkey.pem` в `/etc/letsencrypt/live/ТВОЙ_ДОМЕН/`. Если Certbot сохранил их под другим именем, точные пути покажет `sudo certbot certificates`. Для сертификата от панели, другого ACME-клиента или своего центра сертификации открой `nano "$WORK/selfsteal.conf"` и укажи фактические пути:
+Отдельный `--cert` без `--key` ищет `privkey.pem` рядом с сертификатом. Закрытый ключ не копируется и не выводится. Для частного CA укажи `--ca /путь/к/ca.pem`. Без `--install-deps` пакеты не устанавливаются. Учти: пакет nginx на чистой системе может включить стандартный сайт на `:80`, что важно для уже существующих standalone-продлений.
 
-```nginx
-server_name vpn.example.com;
-ssl_certificate     /etc/nginx/tls/vpn-v2/fullchain.pem;
-ssl_certificate_key /etc/nginx/tls/vpn-v2/privkey.pem;
-```
+**В 3x-ui один раз** укажи в существующем inbound: **Target / Dest** `127.0.0.1:8443`, **SNI / serverNames** свой домен, **xver** `0`. У клиента тот же SNI и публичный порт `443`. Для другого свободного локального порта есть `--port`. Установщик печатает точные поля для твоего домена, не заменяет БД панели и не трогает ключи REALITY, UUID и Short ID. Не указывай в target собственный публичный `:443`.
 
-В `fullchain.pem` первым идёт сертификат домена, затем промежуточные сертификаты. Домен должен входить в SAN. `privkey.pem` содержит TLS-ключ этого сертификата; ключ REALITY сюда не подходит. Не клади закрытый ключ в GitHub или каталог сайта.
+## Сертификаты и откат
 
-<details>
-<summary>Если сертификата ещё нет: Let's Encrypt через Certbot</summary>
-
-Если `http://ТВОЙ_ДОМЕН/.well-known/acme-challenge/` обслуживается на порту `80` из `/var/www/html`, используй webroot. При другом корне сайта замени путь после `-w`:
+- Установщик проверяет закрытый ключ, срок, имя и цепочку сертификата. После `nginx -t` и reload сверяет отпечаток **отдаваемого** сертификата и запрашивает страницу по TLS 1.3 / HTTP/2. Если применить новую конфигурацию не удалось, восстанавливает предыдущие файлы. Исправная повторная установка не перезагружает nginx.
+- `--issue` использует отдельную линию Certbot `selfstealsni-<домен>`. При свободном `:80` используется standalone; при занятом скрипт проверяет, что запрос с нужным Host действительно получает временный challenge из `/var/www/html`. Для другого каталога передай `--webroot /var/www/site`. Он должен быть под контролем root. Если HTTP-01 недоступен, выпусти сертификат через DNS-01 и передай готовую пару. `--agree-tos` принимает [условия Let's Encrypt](https://letsencrypt.org/repository/), `--email` необязателен.
+- Для выпущенного сертификата ставится deploy-hook только для его линии. Проверь планировщик своей установки Certbot (`systemctl list-timers --all`). Для внешнего ACME-клиента или панели добавь `python3 /постоянный/путь/selfsteal.py sync` в существующий deploy-hook после записи обоих файлов. Не открывай права на `/root`: если служба изолирована, настрой доставку пары в закрытый каталог `/etc/nginx/tls/`.
+- Управляемый сайт один: `/etc/nginx/conf.d/selfsteal.conf`. Для перехода со старого ручного шаблона этого репозитория есть `--adopt`. Чужой vhost не заменяется. Для смены сертификата повтори `install` с новыми путями; старую пару сохрани до проверки.
 
 ```bash
-sudo apt install -y certbot
-sudo certbot certonly --webroot -w /var/www/html -d "$DOMAIN" \
-  --deploy-hook 'nginx -t && systemctl reload nginx'
+python3 selfsteal.py plan --domain vpn.example.com --cert-dir /root/cert/vpn.example.com  # без root и записи
+sudo python3 selfsteal.py check     # live TLS, имя, отпечаток, h2 и страница; не тест VLESS-туннеля
+sudo python3 selfsteal.py sync      # перечитать обновлённую пару, если live-проверка не проходит
+sudo python3 selfsteal.py rollback  # предыдущий vhost; при первой установке убрать новый; PEM остаются
 ```
 
-Если входящий `80` недоступен, используй [DNS-плагин своего провайдера](https://eff-certbot.readthedocs.io/en/stable/using.html#dns-plugins). Не отдавай порт `443` nginx ради выпуска сертификата.
+## Если соединения обрываются
 
-</details>
+**По умолчанию сеть не меняется.** nginx обслуживает обычный HTTPS-сайт. Соединение VLESS держит Xray, поэтому изменение таймаутов nginx его не починит. Выбирай профиль по симптому и сравнивай на том же клиенте и той же сети:
 
-**3. Подключи сайт и проверь его до изменения Xray.** Для nginx **старее 1.25.1** в подготовленном файле замени две строки `listen 127.0.0.1:8443 ssl;` и `http2 on;` на одну: `listen 127.0.0.1:8443 ssl http2;`.
+| Профиль | Когда попробовать | Что меняется |
+| --- | --- | --- |
+| `idle` | Обрывается после простоя, под постоянной нагрузкой работает | TCP keepalive: 75 с до первой пробы, интервал 20 с, 6 проб. Только для сокетов с `SO_KEEPALIVE`, если приложение не переопределило значения. |
+| `pmtu` | Маленькие запросы проходят, большие передачи зависают | `net.ipv4.tcp_mtu_probing=1`: ядро пробует меньший размер сегмента, когда обнаруживает проблему PMTU. MTU интерфейса не меняется. |
+| `mobile` | Нужно проверить оба механизма | `idle` и `pmtu` вместе. Для диагностики начинай с одного. |
 
 ```bash
-sudo install --backup=simple --suffix=.prev -m 0644 "$WORK/selfsteal.conf" "$VHOST" &&
-  sudo nginx -t && sudo systemctl reload nginx &&
-curl --noproxy '*' --tlsv1.3 --http2 -fsS --resolve "$DOMAIN:8443:127.0.0.1" \
-  "https://$DOMAIN:8443/" -w '\nHTTP/%{http_version} %{http_code}\n'
+python3 selfsteal.py net diagnose --seconds 10   # дельта TCP-счётчиков всего хоста, без адресов клиентов
+sudo python3 selfsteal.py net show
+sudo python3 selfsteal.py net apply --network idle --idle 75 --interval 20 --probes 6
+sudo python3 selfsteal.py net restore
 ```
 
-Если служба ещё не запущена, после успешного `nginx -t` используй `sudo systemctl start nginx` вместо `reload`. В ответе должны быть «Стенд работает» и `HTTP/2 200`. Для частного центра сертификации добавь к `curl` `--cacert /путь/к/ca.pem`; не отключай проверку через `-k`.
+`--network idle` или `--network pmtu` можно добавить прямо к `install`. Это настройки **всего Linux-хоста**, не одного VPN. По умолчанию они действуют до перезагрузки; `--persist` добавляет отдельный `/etc/sysctl.d/90-selfstealsni.conf`. `net restore` возвращает фактические прежние значения и убирает управляемый файл. Перед сменой профиля сделай `net restore`. Скрипт не меняет firewall, BBR, qdisc или сетевые интерфейсы.
 
-## Настройка Xray / 3x-ui
+Для `idle` / `mobile` команды `plan` и `install` также печатают `tcpKeepAliveIdle` и `tcpKeepAliveInterval`. Если Xray задаёт собственные значения, добавь эти поля в существующий `streamSettings.sockopt` нужного TCP-inbound через панель, сохранив другие настройки, и переподключи клиент. Ни один профиль не восстанавливает уже разорванную сессию и не чинит смену IP, блокировки, перегрузку или сбои UDP/QUIC.
 
-В существующем inbound открой **REALITY** и измени только эти поля:
-
-| Поле | Значение |
-| --- | --- |
-| Target / Dest | `127.0.0.1:8443` |
-| SNI / serverNames | Твой домен, например `vpn.example.com` |
-| xver (PROXY protocol) | `0` |
-
-Сохрани настройки. В клиенте укажи тот же SNI и публичный порт `443`. Ключи REALITY, UUID и Short ID менять не нужно. Не ставь в Target `ТВОЙ_ДОМЕН:443`: он ведёт обратно в Xray. С другого устройства открой `https://ТВОЙ_ДОМЕН/` без `:8443`, затем отдельно проверь подключение VLESS-клиентом.
-
-## Как заменить сертификат на работающем сервере
-
-1. Оставь старую пару файлов на месте до проверки. Для Certbot или панели возьми постоянные пути к обновляемым файлам. Если получил два PEM-файла вручную, положи их в **новый** каталог. Пример для файлов из текущей директории:
-
-   ```bash
-   sudo install -d -o root -g root -m 0700 /etc/nginx/tls/vpn-v2 &&
-     sudo install -o root -g root -m 0644 ./fullchain.pem /etc/nginx/tls/vpn-v2/fullchain.pem &&
-     sudo install -o root -g root -m 0600 ./privkey.pem /etc/nginx/tls/vpn-v2/privkey.pem
-   ```
-
-2. Сохрани рабочий конфиг, затем в редакторе поменяй `ssl_certificate` и `ssl_certificate_key` на пути к новой паре. Для того же домена больше ничего менять не нужно. При смене домена также обнови DNS, `server_name`, SNI в Xray и SNI у клиентов.
-
-   ```bash
-   VHOST=/etc/nginx/conf.d/selfsteal.conf
-   sudo cp -p "$VHOST" "$VHOST.prev" && sudoedit "$VHOST"
-   sudo nginx -t && sudo systemctl reload nginx
-   ```
-
-3. Убедись, что nginx **отдаёт новый сертификат**. Подставь свой домен и путь из `ssl_certificate`. Отпечатки SHA-256 должны совпасть. Повтори и проверку `curl` из шага 3 установки: она проверяет имя и доверие к цепочке.
-
-   ```bash
-   DOMAIN='vpn.example.com'
-   CERT=/etc/nginx/tls/vpn-v2/fullchain.pem
-   sudo openssl x509 -in "$CERT" -noout -fingerprint -sha256
-   openssl s_client -connect 127.0.0.1:8443 -servername "$DOMAIN" </dev/null 2>/dev/null |
-     openssl x509 -noout -fingerprint -sha256
-   ```
-
-**Откат:** если новая пара не подошла, верни сохранённые пути. Xray для этого перезапускать не нужно:
-
-```bash
-sudo cp -p /etc/nginx/conf.d/selfsteal.conf.prev /etc/nginx/conf.d/selfsteal.conf &&
-  sudo nginx -t && sudo systemctl reload nginx
-```
-
-При автоматическом продлении используй постоянные пути (у Certbot это `live/`, не `archive/`). В существующий deploy-hook добавь `nginx -t && systemctl reload nginx` после записи обоих файлов, если этой команды ещё нет. Без reload nginx продолжит отдавать сертификат, загруженный в память.
+[Ручная установка и проверка сертификата](docs/manual.md) · [Шаблон nginx](selfsteal.conf)
