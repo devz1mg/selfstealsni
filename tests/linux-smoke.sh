@@ -21,7 +21,18 @@ leaf() {
 leaf a origin.example.test; leaf b origin.example.test; leaf acme-api localhost
 systemctl start nginx
 base=(install --domain origin.example.test --ca "$t/ca.pem")
-s "${base[@]}" --cert-dir "$t/a"
+# Exercise adoption of this project's old manual template. A plain install must refuse it.
+python3 - "$t" "$vhost" <<'PY'
+from pathlib import Path
+import sys,re,subprocess
+t,vhost=map(Path,sys.argv[1:]); v=Path('selfsteal.conf').read_text().replace('/etc/letsencrypt/live/sni.example.com/',str(t/'a')+'/').replace('sni.example.com','origin.example.test')
+ver=re.search(rb'nginx/(\d+)\.(\d+)\.(\d+)',subprocess.check_output(['nginx','-v'],stderr=subprocess.STDOUT))
+if tuple(map(int,ver.groups())) < (1,25,1): v=v.replace('listen 127.0.0.1:8443 ssl;\n    http2 on;', 'listen 127.0.0.1:8443 ssl http2;')
+vhost.write_text(v)
+PY
+nginx -t; systemctl reload nginx
+if s "${base[@]}" --cert-dir "$t/a"; then exit 6; fi
+s "${base[@]}" --cert-dir "$t/a" --adopt
 s check
 backup=$(sha256sum "$state/previous.json"); s "${base[@]}" --cert-dir "$t/a"; [[ $(sha256sum "$state/previous.json") == "$backup" ]]
 site=$(sha256sum "$vhost"); if s "${base[@]}" --cert "$t/a/fullchain.pem" --key "$t/b/privkey.pem"; then exit 4; fi
@@ -29,6 +40,16 @@ site=$(sha256sum "$vhost"); if s "${base[@]}" --cert "$t/a/fullchain.pem" --key 
 s "${base[@]}" --cert-dir "$t/b"; s check; s rollback
 [[ $(sha256sum "$vhost") == "$site" ]]; s check
 printf 'PASS: existing certificates, idempotence, rejected key mismatch, rotation and rollback\n'
+# Another healthy vhost would conflict with the *candidate* server_name, not the current one.
+leaf other conflict.example.test
+cat > /etc/nginx/conf.d/ci-conflict.conf <<EOF
+server { listen 127.0.0.1:8443 ssl; server_name conflict.example.test; ssl_certificate $t/other/fullchain.pem; ssl_certificate_key $t/other/privkey.pem; return 404; }
+EOF
+nginx -t; systemctl reload nginx
+if s install --domain conflict.example.test --cert-dir "$t/other" --ca "$t/ca.pem"; then exit 7; fi
+[[ $(sha256sum "$vhost") == "$site" ]]; s check; rm /etc/nginx/conf.d/ci-conflict.conf; nginx -t; systemctl reload nginx
+echo 'PASS: legacy adoption gate and automatic recovery of live origin after candidate config rejection'
+s net diagnose --seconds 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "Tcp.RetransSegs" in d["host_tcp_delta"] and isinstance(d["established_on_port"],int)'
 s net show > "$t/net-before.json"; s net apply --network mobile --persist; s net apply --network mobile --persist
 [[ $(sysctl -n net.ipv4.tcp_mtu_probing) == 1 && $(sysctl -n net.ipv4.tcp_keepalive_time) == 75 ]]
 s net restore; s net show > "$t/net-restored.json"; cmp "$t/net-before.json" "$t/net-restored.json"

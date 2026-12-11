@@ -585,13 +585,14 @@ def rollback():
     before = active()
     for rec in data["files"]:
         p = Path(rec["path"])
-        require(
-            p in state_files() and digest(read_regular(p)) == rec["expect"],
-            "Файл изменён вручную: автоматический откат отменён.",
-        )
+        require(p in state_files(), "Неизвестный путь в журнале отката.")
         x = rec["old"]
         updates[p] = (
             None if x is None else (base64.b64decode(x[0], validate=True), x[1])
+        )
+        require(
+            digest(read_regular(p)) in (rec["expect"], digest(updates[p])),
+            "Файл изменён вручную: автоматический откат отменён.",
         )
     updates[bak] = None
 
@@ -967,6 +968,10 @@ def main(argv=None):
             except Error:
                 if a.command == "check":
                     raise
+                require(
+                    active(),
+                    "nginx остановлен. sync не запускает остановленную службу.",
+                )
                 activate()
                 health(p, fp)
             print("OK: TLS 1.3, HTTP/2 200, правильный сертификат.")
