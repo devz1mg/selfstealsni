@@ -19,7 +19,8 @@ leaf() {
     -days 2 -sha256 -extfile "$t/$1/ext" -out "$t/$1/fullchain.pem" 2>/dev/null
 }
 leaf a origin.example.test; leaf b origin.example.test; leaf acme-api localhost
-systemctl start nginx
+# On the disposable runner, start once with the good fixture: a reload would return before worker turnover finishes.
+systemctl stop nginx
 base=(install --domain origin.example.test --ca "$t/ca.pem")
 # Exercise adoption of this project's old manual template. A plain install must refuse it.
 python3 - "$t" "$vhost" <<'PY'
@@ -30,7 +31,11 @@ ver=re.search(rb'nginx/(\d+)\.(\d+)\.(\d+)',subprocess.check_output(['nginx','-v
 if tuple(map(int,ver.groups())) < (1,25,1): v=v.replace('listen 127.0.0.1:8443 ssl;\n    http2 on;', 'listen 127.0.0.1:8443 ssl http2;')
 vhost.write_text(v)
 PY
-nginx -t; systemctl reload nginx
+nginx -t; systemctl start nginx
+live_manual() { curl -q --retry 5 --retry-connrefused --http2 --noproxy '*' --cacert "$t/ca.pem" --resolve origin.example.test:8443:127.0.0.1 -fsS https://origin.example.test:8443/ >/dev/null; }
+live_manual
+control_stamp() { systemctl show nginx -p MainPID -p ExecReload -p ActiveEnterTimestampMonotonic; }
+initial_stamp=$(control_stamp)
 # Workers have a working site cached. Recreate the reported *disk* state exactly:
 # nginx 1.24 rejects http2 on; the unedited example's certificate may not exist either.
 cp selfsteal.conf "$vhost"; cp "$vhost" "$t/broken-original"
@@ -39,12 +44,15 @@ grep -F 'unknown directive "http2" in /etc/nginx/conf.d/selfsteal.conf:' "$t/leg
 if s "${base[@]}" --cert-dir "$t/a"; then exit 6; fi
 cmp -s "$vhost" "$t/broken-original"
 # A second, initially masked error must not be bypassed or cause nginx to reload.
-curl -q --retry 5 --retry-connrefused --http2 --noproxy '*' --cacert "$t/ca.pem" --resolve origin.example.test:8443:127.0.0.1 -fsS https://origin.example.test:8443/ >/dev/null
 workers() { ps -o pid=,args= --ppid "$(systemctl show -p MainPID --value nginx)" | awk '/nginx: worker process$/ {print $1}' | sort -n; }
 initial_workers=$(workers); [[ -n $initial_workers ]]
 printf 'ci_unknown_directive;\n' > /etc/nginx/conf.d/zzz-invalid-ci.conf
 if s "${base[@]}" --cert-dir "$t/a" --adopt; then exit 21; fi
-cmp -s "$vhost" "$t/broken-original"; [[ $(workers) == "$initial_workers" && ! -e "$state/site.json" ]]
+cmp "$vhost" "$t/broken-original" || { echo 'broken file was not restored byte for byte'; exit 22; }
+[[ $(control_stamp) == "$initial_stamp" ]] || { echo 'service was restarted/reloaded'; exit 23; }
+[[ $(workers) == "$initial_workers" ]] || { echo "worker mismatch: $initial_workers => $(workers)"; exit 24; }
+[[ ! -e "$state/site.json" ]] || { echo 'unexpected published management state'; exit 25; }
+live_manual
 rm /etc/nginx/conf.d/zzz-invalid-ci.conf
 s "${base[@]}" --cert-dir "$t/a" --adopt
 s check
