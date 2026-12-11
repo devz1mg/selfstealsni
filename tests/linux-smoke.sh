@@ -31,9 +31,18 @@ if tuple(map(int,ver.groups())) < (1,25,1): v=v.replace('listen 127.0.0.1:8443 s
 vhost.write_text(v)
 PY
 nginx -t; systemctl reload nginx
+# Workers have a working site cached. Recreate the reported *disk* state exactly:
+# nginx 1.24 rejects http2 on; the unedited example's certificate may not exist either.
+cp selfsteal.conf "$vhost"; cp "$vhost" "$t/broken-original"
+if nginx -t >"$t/legacy-diagnostic" 2>&1; then echo 'expected nginx 1.24 legacy failure'; exit 20; fi
+grep -F 'unknown directive "http2" in /etc/nginx/conf.d/selfsteal.conf:' "$t/legacy-diagnostic"
 if s "${base[@]}" --cert-dir "$t/a"; then exit 6; fi
+cmp -s "$vhost" "$t/broken-original"
 s "${base[@]}" --cert-dir "$t/a" --adopt
 s check
+archive="$state/legacy-http2-$(sha256sum "$t/broken-original" | cut -d' ' -f1).bak"
+cmp -s "$archive" "$t/broken-original"; [[ $(stat -c %a "$archive") == 600 ]]
+nginx -t; echo 'PASS: adoption from unknown http2 directive with stale PEM paths; original preserved; live HTTP/2 verified'
 backup=$(sha256sum "$state/previous.json"); s "${base[@]}" --cert-dir "$t/a"; [[ $(sha256sum "$state/previous.json") == "$backup" ]]
 site=$(sha256sum "$vhost"); if s "${base[@]}" --cert "$t/a/fullchain.pem" --key "$t/b/privkey.pem"; then exit 4; fi
 [[ $(sha256sum "$vhost") == "$site" ]]; s check
