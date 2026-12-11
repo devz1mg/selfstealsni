@@ -367,9 +367,30 @@ def health(p, fingerprint, attempts=12):
 
 def nginx_test(included=False):
     r = run("nginx", "-T" if included else "-t", check=False)
+    if r.returncode:
+        # Do not echo nginx -T or arbitrary stderr: unrelated vhosts may contain secrets.
+        hit = re.search(
+            rb'\[emerg\](?:\s+\d+#\d+:)?\s+unknown directive "http2" in '
+            + re.escape(os.fsencode(VHOST))
+            + rb":(\d+)[ \t\r]*$",
+            r.stderr,
+            re.M,
+        )
+        if hit:
+            raise LegacyHttp2(int(hit[1]))
+        if (
+            b"requires ngx_http_v2_module" in r.stderr
+            or b"requires the ngx_http_v2_module" in r.stderr
+        ):
+            raise Error(
+                "Эта сборка nginx не поддерживает HTTP/2. Проверь nginx -V; нужен ngx_http_v2_module."
+            )
+        raise Error(
+            "Конфигурация не прошла nginx -t. Точная причина на сервере: sudo nginx -t."
+        )
     require(
-        not r.returncode and b"conflicting server name" not in r.stderr.lower(),
-        "nginx -t: ошибка или конфликт server_name. Подробности: sudo nginx -t.",
+        b"conflicting server name" not in r.stderr.lower(),
+        "nginx сообщил о конфликте server_name. Проверь sudo nginx -t.",
     )
     if included:
         require(
@@ -616,14 +637,105 @@ def issue_hook(p):
     ).encode()
 
 
+class LegacyHttp2(Error):
+    def __init__(self, line):
+        self.http2_line = line
+        super().__init__(
+            f"{VHOST}:{line}: nginx не распознаёт http2 on;. Проверь nginx -v и поддержку HTTP/2 в nginx -V."
+        )
+
+
+def manual_site(data):
+    """Accept only this project's static site, not another site sharing its port or title."""
+
+    def compact(text):
+        raw = "\n".join(s for s in text.splitlines() if not s.lstrip().startswith("#"))
+        # Ignore layout outside literals, never change the contents of a quoted PEM path or the page.
+        flat = re.sub(
+            r""""[^"\n]*"|'[^'\n]*'|\s+""",
+            lambda m: " " if m[0].isspace() else m[0],
+            raw,
+        ).strip()
+        return re.sub(r'(ssl_certificate(?:_key)? )([^"\s;]+);', r'\1"\2";', flat)
+
+    try:
+        flat = compact(data.decode("utf-8"))
+        host = re.search(r"\bserver_name ([^ ;]+);", flat)
+        listen = re.search(r"\blisten 127\.0\.0\.1:(\d{1,5}) ssl(?: http2)?;", flat)
+        cert = re.search(r'\bssl_certificate "([^"]+)";', flat)
+        key = re.search(r'\bssl_certificate_key "([^"]+)";', flat)
+        if not (host and listen and cert and key):
+            return None
+        p = {
+            "domain": fqdn(host[1]),
+            "port": int(listen[1]),
+            "certificate": safe_path(cert[1]),
+            "key_file": safe_path(key[1]),
+        }
+        if 1024 <= p["port"] <= 65535 and any(
+            flat == compact(render(p, v)) for v in ((1, 24, 0), (1, 25, 1))
+        ):
+            return p
+    except (ValueError, Error):
+        pass
+    return None
+
+
+def repair_legacy_http2(a, p, old, original, version, error):
+    """Establish a tested rollback file before normal installation. Never reload in this step."""
+    rows = old[0].splitlines()
+    require(
+        0 < error.http2_line <= len(rows)
+        and re.fullmatch(rb"\s*http2\s+on;\s*", rows[error.http2_line - 1]),
+        "Содержимое vhost не совпало с диагностикой nginx; ничего не исправлено.",
+    )
+    require(
+        version < (1, 25, 1),
+        "Этот nginx должен распознавать http2 on;. Проверь наличие ngx_http_v2_module (nginx -V); файл не изменён.",
+    )
+    if not a.issue:
+        cert_check(p)  # do not change even the old file on bad operator input
+    prior = dict(original)
+    try:
+        if not all(Path(prior[k]).is_file() for k in ("certificate", "key_file")):
+            raise FileNotFoundError()
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+            prior["certificate"], prior["key_file"], password=lambda: ""
+        )
+    except (OSError, ValueError):
+        require(
+            not a.issue,
+            "Старая пара PEM недоступна. Для восстановления передай существующую пару --cert-dir/--cert, а не --issue.",
+        )
+        prior.update({k: p[k] for k in ("domain", "certificate", "key_file")})
+    compatible = (
+        render(prior, version)
+        .replace(MARK, "# Compatible manual fallback (pre-adoption).\n", 1)
+        .encode()
+    )
+    require(
+        read_regular(VHOST) == old,
+        "Vhost изменился во время проверки; попробуй ещё раз.",
+    )
+    archive = STATE / ("legacy-http2-" + hashlib.sha256(old[0]).hexdigest() + ".bak")
+    saved = read_regular(archive)
+    if saved is None:
+        put(archive, (old[0], 0o600))
+    else:
+        require(
+            saved[0] == old[0] and (os.name != "posix" or saved[1] & 0o077 == 0),
+            "Архив vhost не совпал; не перезаписываю.",
+        )
+    change_files({VHOST: (compatible, old[1])}, lambda: nginx_test(True), lambda: None)
+    print(f"Исправлен синтаксис HTTP/2 старого шаблона, исходник: {archive}.")
+
+
 def install(a, p):
     if a.issue:
         acme_args(a, None)
-    dependencies(a)
-    nginx_test()
     old = read_regular(VHOST)
     owned = load_doc(STATE / "site.json")
-    was = active()
+    original = manual_site(old[0]) if old and not owned else None
     if old:
         if owned:
             require(
@@ -632,20 +744,20 @@ def install(a, p):
                 "Управляемый vhost изменён вручную. Сначала разберись с изменениями.",
             )
         else:
-            lines = [x for x in old[0].splitlines() if not x.lstrip().startswith(b"#")]
-            compact = b" ".join(b" ".join(lines).split())
             require(
-                a.adopt
-                and compact.count(b"server {") == 1
-                and compact.count(b"listen ") == 1
-                and re.search(rb"listen 127\.0\.0\.1:[0-9]+ ssl(?: http2)?;", compact)
-                and PAGE.encode() in compact,
-                "Уже есть чужой vhost. --adopt разрешает заменить только прежний loopback-шаблон этого проекта.",
+                original,
+                "Этот vhost отличается от ручного шаблона проекта; не перезаписываю.",
+            )
+            require(
+                a.adopt,
+                "Найден ручной шаблон selfstealsni. Для его переноса повтори install с --adopt.",
             )
     else:
         require(
             not owned, "Управляемый vhost исчез: автоматическая перезапись отключена."
         )
+    dependencies(a)
+    was = active()
     # An nginx wildcard listener must not turn a nominally local endpoint into a public one.
     listening = run("ss", "-H", "-ltnp", f"sport = :{p['port']}").stdout.splitlines()
     for row in listening:
@@ -664,7 +776,8 @@ def install(a, p):
     m = re.search(rb"nginx/(\d+)\.(\d+)\.(\d+)", v.stderr + v.stdout)
     if m is None:
         raise Error("Неизвестная версия nginx.")
-    conf = (render(p, tuple(map(int, m.groups()))).encode(), 0o644)
+    version = tuple(map(int, m.groups()))
+    conf = (render(p, version).encode(), 0o644)
     hook_old = read_regular(HOOK)
     managed_hook = bool(owned and owned.get("hook_sha256"))
     if managed_hook:
@@ -678,6 +791,12 @@ def install(a, p):
     )
     if hook and not managed_hook:
         require(hook_old is None, "Чужой deploy-hook не будет заменён.")
+    try:
+        nginx_test()
+    except LegacyHttp2 as err:
+        if not (a.adopt and original and old and not owned):
+            raise
+        repair_legacy_http2(a, p, old, original, version, err)
     if a.issue:
         obtain(a)
     fp = cert_check(p)
@@ -868,6 +987,14 @@ def wizard():
         default = Path(cert).parent / "privkey.pem"
         if not default.is_file():
             av += ["--key", input("Путь к парному приватному ключу: ").strip()]
+    previous = read_regular(VHOST)
+    if previous and not (STATE / "site.json").exists() and manual_site(previous[0]):
+        if input(
+            "Найден ручной шаблон selfstealsni. Принять его под управление и адаптировать к nginx? [y/N] "
+        ).strip().lower() in ("y", "yes", "да"):
+            av += ["--adopt"]
+        else:
+            raise Error("Отменено: прежний vhost не изменён.")
     missing = any(
         not shutil.which(x)
         for x in (

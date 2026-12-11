@@ -38,6 +38,14 @@ if nginx -t >"$t/legacy-diagnostic" 2>&1; then echo 'expected nginx 1.24 legacy 
 grep -F 'unknown directive "http2" in /etc/nginx/conf.d/selfsteal.conf:' "$t/legacy-diagnostic"
 if s "${base[@]}" --cert-dir "$t/a"; then exit 6; fi
 cmp -s "$vhost" "$t/broken-original"
+# A second, initially masked error must not be bypassed or cause nginx to reload.
+curl -q --retry 5 --retry-connrefused --http2 --noproxy '*' --cacert "$t/ca.pem" --resolve origin.example.test:8443:127.0.0.1 -fsS https://origin.example.test:8443/ >/dev/null
+workers() { ps -o pid=,args= --ppid "$(systemctl show -p MainPID --value nginx)" | awk '/nginx: worker process$/ {print $1}' | sort -n; }
+initial_workers=$(workers); [[ -n $initial_workers ]]
+printf 'ci_unknown_directive;\n' > /etc/nginx/conf.d/zzz-invalid-ci.conf
+if s "${base[@]}" --cert-dir "$t/a" --adopt; then exit 21; fi
+cmp -s "$vhost" "$t/broken-original"; [[ $(workers) == "$initial_workers" && ! -e "$state/site.json" ]]
+rm /etc/nginx/conf.d/zzz-invalid-ci.conf
 s "${base[@]}" --cert-dir "$t/a" --adopt
 s check
 archive="$state/legacy-http2-$(sha256sum "$t/broken-original" | cut -d' ' -f1).bak"
